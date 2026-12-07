@@ -296,6 +296,120 @@ def conversations_preview_message(
     )
 
 
+def read_upload(file_path: str, initial_comment: str | None) -> tuple[str, bytes]:
+    """The file's name and bytes, refused before any Slack call when the path or comment is unusable."""
+    if not os.path.isabs(file_path):
+        raise SlackError("file_path must be an absolute path")
+    if not os.path.isfile(file_path):
+        raise SlackError(f"no such file: {file_path}")
+    with open(file_path, "rb") as f:
+        content = f.read()
+    if not content:
+        raise SlackError(f"refusing to upload an empty file: {file_path}")
+    if initial_comment:
+        check_comment(initial_comment)
+    return os.path.basename(file_path), content
+
+
+def check_comment(comment: str) -> None:
+    """An upload's comment gets the mention check and the paragraphs rule; it has no content_type to rewrite into."""
+    try:
+        style = parse_style(os.environ.get(STYLE_ENV)) - {"plain-markup"}
+    except ValueError as error:
+        raise SlackError(str(error)) from error
+    result = check(comment, "text/plain", style)
+    if result.issues:
+        raise SlackError(refusal(result))
+
+
+def upload_hash(
+    channel: str, thread_ts: str | None, filename: str, title: str | None, comment: str | None, content: bytes
+) -> str:
+    """Identity of an upload: the resolved channel, how it is shared, and the exact file bytes."""
+    canon = json.dumps(
+        {
+            "channel": channel,
+            "thread_ts": thread_ts or None,
+            "filename": filename,
+            "title": title or None,
+            "initial_comment": comment or None,
+            "file_sha256": hashlib.sha256(content).hexdigest(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()[:16]
+
+
+@tool(WRITE)
+def files_upload_preview(
+    channel_id: str,
+    file_path: str,
+    thread_ts: str | None = None,
+    title: str | None = None,
+    initial_comment: str | None = None,
+) -> str:
+    """Upload a DRAFT of a file to your own DM, with the comment it would carry, and return its preview_hash.
+    file_path: an absolute path on the machine running this server. Sending it is files_upload with the same
+    channel_id, file_path, thread_ts, title and initial_comment plus preview_hash; it refuses the upload if any of
+    them or the file's bytes changed since the preview. Previews live until the server restarts."""
+    check_thread_ts(thread_ts)
+    filename, content = read_upload(file_path, initial_comment)
+    s = slack()
+    channel = s.resolve_channel(channel_id, open_dm=True)
+    digest = upload_hash(channel, thread_ts, filename, title, initial_comment, content)
+    where = f"{channel_id.strip()} ({channel})" + (f", thread {thread_ts}" if thread_ts else "")
+    header = f"DRAFT → {where} · preview_hash {digest}"
+    self_dm = s.resolve_channel(f"@{s.me()}", open_dm=True)
+    s.upload(
+        filename,
+        content,
+        self_dm,
+        title=title,
+        initial_comment=f"{header}\n\n{initial_comment}" if initial_comment else header,
+    )
+    with _previews_lock:
+        _previews.add(digest)
+    return (
+        f"Previewed {filename} ({len(content)} bytes) in your DM {self_dm}. preview_hash={digest}: after approval, call "
+        f"files_upload with the same channel_id, file_path, thread_ts, title and initial_comment plus this preview_hash."
+    )
+
+
+@tool(DESTRUCTIVE)
+def files_upload(
+    channel_id: str,
+    file_path: str,
+    thread_ts: str | None = None,
+    title: str | None = None,
+    initial_comment: str | None = None,
+    preview_hash: str | None = None,
+) -> str:
+    """Upload a file and share it in a channel or DM as you, with an optional comment. file_path: an absolute path
+    on the machine running this server; title defaults to the file name. preview_hash: from files_upload_preview;
+    the upload is then refused unless the target, thread_ts, file name, title, comment and the file's bytes are
+    exactly what was previewed, and each preview uploads once."""
+    check_thread_ts(thread_ts)
+    filename, content = read_upload(file_path, initial_comment)
+    s = slack()
+    channel = s.resolve_channel(channel_id, open_dm=True)
+    if preview_hash is not None:
+        claim_preview(preview_hash, upload_hash(channel, thread_ts, filename, title, initial_comment, content))
+    try:
+        info = s.upload(filename, content, channel, thread_ts=thread_ts, title=title, initial_comment=initial_comment or None)
+    except (
+        SlackError
+    ):  # failed before completing, or Slack refused the completion: nothing shared; a transport error completing it stays spent
+        if preview_hash is not None:
+            with _previews_lock:
+                _previews.add(preview_hash)
+        raise
+    where = f" in thread {thread_ts}" if thread_ts else ""
+    link = f", {info['permalink']}" if info.get("permalink") else ""
+    return f"Uploaded {filename} to {channel}{where} (file {info.get('id', '')}{link})"
+
+
 @tool(DESTRUCTIVE)
 def conversations_update_message(channel_id: str, timestamp: str, text: str, content_type: str = "text/markdown") -> str:
     """Edit a message you posted, replacing its text. content_type as in conversations_add_message; text/plain is
