@@ -19,6 +19,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 API = "https://slack.com/api/"
 FILES_HOST = "files.slack.com"
 MAX_RETRIES = 2
+UPLOAD_TIMEOUT = httpx.Timeout(30, write=300)  # a report of tens of MB needs longer than the 30 s API timeout to send
 
 
 class SlackError(ToolError):
@@ -82,13 +83,18 @@ class Slack:
     def upload(self, filename: str, content: bytes, channel: str, **share: Any) -> dict:
         """Upload bytes and share them in channel: get an upload URL, POST the raw bytes, complete the upload.
         share: thread_ts, title, initial_comment. Returns the completed file object."""
-        target = self.call("files.getUploadURLExternal", filename=filename, length=len(content))
-        url = target.get("upload_url", "")
-        if httpx.URL(url).host != FILES_HOST or not url.startswith("https://"):
-            raise SlackError(f"refusing to upload to a non-Slack URL: {url}")
-        request = self.http.build_request("POST", url, content=content, headers={"Content-Type": "application/octet-stream"})
-        del request.headers["Authorization"]  # the upload URL authorizes itself; the token stays on slack.com/api
-        resp = self.http.send(request, follow_redirects=False)
+        try:  # nothing is shared before files.completeUploadExternal, so any failure up to it is a SlackError
+            target = self.call("files.getUploadURLExternal", filename=filename, length=len(content))
+            url = target.get("upload_url", "")
+            if httpx.URL(url).host != FILES_HOST or not url.startswith("https://"):
+                raise SlackError(f"refusing to upload to a non-Slack URL: {url}")
+            request = self.http.build_request(
+                "POST", url, content=content, headers={"Content-Type": "application/octet-stream"}, timeout=UPLOAD_TIMEOUT
+            )
+            del request.headers["Authorization"]  # the upload URL authorizes itself; the token stays on slack.com/api
+            resp = self.http.send(request, follow_redirects=False)
+        except httpx.HTTPError as error:
+            raise SlackError(f"file upload failed before sharing: {type(error).__name__}") from error
         if resp.status_code != 200:
             raise SlackError(f"file upload failed with HTTP {resp.status_code}")
         title = share.pop("title", None) or filename

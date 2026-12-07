@@ -381,24 +381,29 @@ def files_upload_preview(
 def files_upload(
     channel_id: str,
     file_path: str,
-    preview_hash: str,
     thread_ts: str | None = None,
     title: str | None = None,
     initial_comment: str | None = None,
+    preview_hash: str | None = None,
 ) -> str:
-    """Upload a file and share it in a channel or DM as you, with an optional comment. Requires the preview_hash
-    from files_upload_preview: the upload is refused unless the target, thread_ts, file name, title, comment and
-    the file's bytes are exactly what was previewed, and each preview uploads once."""
+    """Upload a file and share it in a channel or DM as you, with an optional comment. file_path: an absolute path
+    on the machine running this server; title defaults to the file name. preview_hash: from files_upload_preview;
+    the upload is then refused unless the target, thread_ts, file name, title, comment and the file's bytes are
+    exactly what was previewed, and each preview uploads once."""
     check_thread_ts(thread_ts)
     filename, content = read_upload(file_path, initial_comment)
     s = slack()
     channel = s.resolve_channel(channel_id, open_dm=True)
-    claim_preview(preview_hash, upload_hash(channel, thread_ts, filename, title, initial_comment, content))
+    if preview_hash is not None:
+        claim_preview(preview_hash, upload_hash(channel, thread_ts, filename, title, initial_comment, content))
     try:
         info = s.upload(filename, content, channel, thread_ts=thread_ts, title=title, initial_comment=initial_comment or None)
-    except SlackError:  # Slack refused a step, so nothing was shared; a transport error may have shared it, so it stays spent
-        with _previews_lock:
-            _previews.add(preview_hash)
+    except (
+        SlackError
+    ):  # failed before completing, or Slack refused the completion: nothing shared; a transport error completing it stays spent
+        if preview_hash is not None:
+            with _previews_lock:
+                _previews.add(preview_hash)
         raise
     where = f" in thread {thread_ts}" if thread_ts else ""
     link = f", {info['permalink']}" if info.get("permalink") else ""

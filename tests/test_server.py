@@ -398,7 +398,9 @@ def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, t
         "channel_id": "D0SELF",
         "initial_comment": f"DRAFT → #general (C01GEN), thread 1.1 · preview_hash {digest}\n\nReport attached.",
     }
-    out = server.files_upload("#general", path, digest, thread_ts="1.1", title="Weekly", initial_comment="Report attached.")
+    out = server.files_upload(
+        "#general", path, preview_hash=digest, thread_ts="1.1", title="Weekly", initial_comment="Report attached."
+    )
     assert fake.last("files.getUploadURLExternal") == {"filename": "report.html", "length": str(len(REPORT))}
     upload = fake.last("upload")
     assert upload["body"] == REPORT and upload["content-type"] == "application/octet-stream"
@@ -414,7 +416,7 @@ def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, t
 
 def test_upload_title_defaults_to_the_file_name(fake, tmp_path):
     path = upload_env(fake, tmp_path)
-    server.files_upload("#general", path, preview_upload(path))
+    server.files_upload("#general", path, preview_hash=preview_upload(path))
     body = fake.last("files.completeUploadExternal")
     assert body == {"files": [{"id": "F0UP", "title": "report.html"}], "channel_id": "C01GEN"}
 
@@ -426,7 +428,7 @@ def uploads(fake):
 def test_upload_refused_without_a_matching_preview(fake, tmp_path):
     path = upload_env(fake, tmp_path)
     with pytest.raises(SlackError, match="does not match"):
-        server.files_upload("#general", path, "0" * 16)
+        server.files_upload("#general", path, preview_hash="0" * 16)
     assert uploads(fake) == []
 
 
@@ -436,7 +438,7 @@ def test_upload_refused_when_the_file_changed_after_the_preview(fake, tmp_path):
     fake.calls.clear()
     (tmp_path / "report.html").write_bytes(REPORT.replace(b"Weekly", b"Daily"))
     with pytest.raises(SlackError, match="does not match"):
-        server.files_upload("#general", path, digest)
+        server.files_upload("#general", path, preview_hash=digest)
     assert uploads(fake) == []
     assert digest in server._previews
 
@@ -455,11 +457,11 @@ def test_upload_refused_when_target_or_sharing_changed_and_on_second_send(fake, 
         ("#general", path, {"initial_comment": "see this", "title": "Other"}),
     ):
         with pytest.raises(SlackError, match="does not match"):
-            server.files_upload(channel, file_path, digest, **kwargs)
+            server.files_upload(channel, file_path, preview_hash=digest, **kwargs)
     assert uploads(fake) == []
-    server.files_upload("#general", path, digest, initial_comment="see this")
+    server.files_upload("#general", path, preview_hash=digest, initial_comment="see this")
     with pytest.raises(SlackError, match="does not match"):
-        server.files_upload("#general", path, digest, initial_comment="see this")
+        server.files_upload("#general", path, preview_hash=digest, initial_comment="see this")
     with pytest.raises(SlackError, match="does not match"):
         server.conversations_add_message("#general", text="see this", preview_hash=digest)
 
@@ -470,15 +472,38 @@ def test_a_message_preview_cannot_send_a_file(fake, tmp_path):
     digest = out.split("preview_hash=")[1].split(":")[0]
     fake.calls.clear()
     with pytest.raises(SlackError, match="does not match"):
-        server.files_upload("#general", path, digest)
+        server.files_upload("#general", path, preview_hash=digest)
     assert uploads(fake) == []
 
 
-def test_preview_hash_is_required_to_upload():
-    params = inspect.signature(server.files_upload).parameters
-    assert params["preview_hash"].default is inspect.Parameter.empty
+def test_upload_without_a_preview_goes_straight_to_the_target(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    out = server.files_upload("#general", path, initial_comment="Report attached.")
+    assert [m for m, _ in fake.calls if m == "files.completeUploadExternal"] == ["files.completeUploadExternal"]
+    assert fake.last("files.completeUploadExternal")["channel_id"] == "C01GEN"
+    assert fake.last("upload")["body"] == REPORT
+    assert out.startswith("Uploaded report.html to C01GEN (file F0UP")
     tool = next(t for t in anyio.run(server.mcp.list_tools) if t.name == "files_upload")
-    assert "preview_hash" in tool.input_schema["required"]
+    assert tool.input_schema["required"] == ["channel_id", "file_path"]
+
+
+def test_failure_before_completing_keeps_the_preview(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path)
+    fake.calls.clear()
+
+    def write_timeout(req):
+        raise httpx.WriteTimeout("timed out")
+
+    fake.responses["upload"] = write_timeout
+    with pytest.raises(SlackError, match="before sharing: WriteTimeout"):
+        server.files_upload("#general", path, preview_hash=digest)
+    assert digest in server._previews
+    fake.responses["files.getUploadURLExternal"] = lambda body: httpx.Response(502)
+    with pytest.raises(SlackError, match="before sharing: HTTPStatusError"):
+        server.files_upload("#general", path, preview_hash=digest)
+    assert digest in server._previews
+    assert not [m for m, _ in fake.calls if m == "files.completeUploadExternal"]
 
 
 def test_failed_upload_keeps_the_preview(fake, tmp_path):
@@ -488,11 +513,11 @@ def test_failed_upload_keeps_the_preview(fake, tmp_path):
         200, json={"ok": False, "error": "not_in_channel"}
     )
     with pytest.raises(SlackError, match="not_in_channel"):
-        server.files_upload("#general", path, digest)
+        server.files_upload("#general", path, preview_hash=digest)
     assert digest in server._previews
     fake.responses["upload"] = lambda req: httpx.Response(500)
     with pytest.raises(SlackError, match="HTTP 500"):
-        server.files_upload("#general", path, digest)
+        server.files_upload("#general", path, preview_hash=digest)
     assert digest in server._previews
 
 
@@ -505,7 +530,7 @@ def test_upload_transport_error_spends_the_preview(fake, tmp_path):
 
     fake.responses["files.completeUploadExternal"] = timeout
     with pytest.raises(httpx.ReadTimeout):
-        server.files_upload("#general", path, digest)
+        server.files_upload("#general", path, preview_hash=digest)
     assert digest not in server._previews
 
 
@@ -530,7 +555,7 @@ def test_unusable_file_is_refused_before_any_slack_call(fake, tmp_path):
         with pytest.raises(SlackError, match=error):
             server.files_upload_preview("#general", file_path)
         with pytest.raises(SlackError, match=error):
-            server.files_upload("#general", file_path, "0" * 16)
+            server.files_upload("#general", file_path, preview_hash="0" * 16)
     assert fake.calls == []
 
 
