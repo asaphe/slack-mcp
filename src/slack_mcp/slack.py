@@ -79,6 +79,24 @@ class Slack:
         resp.raise_for_status()
         return resp.text
 
+    def upload(self, filename: str, content: bytes, channel: str, **share: Any) -> dict:
+        """Upload bytes and share them in channel: get an upload URL, POST the raw bytes, complete the upload.
+        share: thread_ts, title, initial_comment. Returns the completed file object."""
+        target = self.call("files.getUploadURLExternal", filename=filename, length=len(content))
+        url = target.get("upload_url", "")
+        if httpx.URL(url).host != FILES_HOST or not url.startswith("https://"):
+            raise SlackError(f"refusing to upload to a non-Slack URL: {url}")
+        request = self.http.build_request("POST", url, content=content, headers={"Content-Type": "application/octet-stream"})
+        del request.headers["Authorization"]  # the upload URL authorizes itself; the token stays on slack.com/api
+        resp = self.http.send(request, follow_redirects=False)
+        if resp.status_code != 200:
+            raise SlackError(f"file upload failed with HTTP {resp.status_code}")
+        title = share.pop("title", None) or filename
+        done = self.call(
+            "files.completeUploadExternal", files=[{"id": target["file_id"], "title": title}], channel_id=channel, **share
+        )
+        return (done.get("files") or [{"id": target["file_id"]}])[0]
+
     def me(self) -> str:
         if self._me is None:
             self._me = self.call("auth.test")["user_id"]

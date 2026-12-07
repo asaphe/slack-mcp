@@ -1,6 +1,6 @@
 # slack-mcp
 
-A lean [MCP](https://modelcontextprotocol.io) server that acts in Slack as **you**, through a user OAuth token (`xoxp-…`). One small Python process covers messaging, threads, search, users, channels, user groups and reactions, plus the APIs most Slack MCP servers skip: scheduled messages, canvases and Slack Lists.
+A lean [MCP](https://modelcontextprotocol.io) server that acts in Slack as **you**, through a user OAuth token (`xoxp-…`). One small Python process covers messaging, threads, search, users, channels, user groups and reactions, plus the APIs most Slack MCP servers skip: file uploads, scheduled messages, canvases and Slack Lists.
 
 ## Tools
 
@@ -10,6 +10,8 @@ A lean [MCP](https://modelcontextprotocol.io) server that acts in Slack as **you
 | `conversations_replies` | A thread as CSV | `conversations.replies` |
 | `conversations_add_message` | Post as you; markdown is rendered by Slack (`markdown_text`), unfurling off | `chat.postMessage` |
 | `conversations_preview_message` | Post a `DRAFT` of a text message to your own DM and return a `preview_hash`; `conversations_add_message` with that hash sends only the identical payload, once | `chat.postMessage` |
+| `files_upload_preview` | Upload a `DRAFT` of a local file, with its comment, to your own DM and return a `preview_hash` | `files.getUploadURLExternal`, `files.completeUploadExternal` |
+| `files_upload` | Upload a local file (an HTML or CSV report, say) to a channel, DM or thread with an optional comment; needs a `preview_hash` from `files_upload_preview` and uploads only the identical file and target, once | `files.getUploadURLExternal`, `files.completeUploadExternal` |
 | `conversations_update_message` | Edit the text of a message you posted (markdown by default) | `chat.update` |
 | `conversations_delete_message` | Delete a message you posted | `chat.delete` |
 | `conversations_search_messages` | Search with channel, user, date and thread filters, or fetch one message by URL | `search.messages` |
@@ -21,11 +23,11 @@ A lean [MCP](https://modelcontextprotocol.io) server that acts in Slack as **you
 | `canvas_create`, `canvas_edit`, `canvas_find_sections`, `canvas_read`, `canvas_delete` | Canvases from and to markdown | `canvases.*`, `files.info` |
 | `list_create`, `list_items`, `list_item_create`, `list_items_update`, `list_item_delete`, `list_delete` | Slack Lists (paid plans); `list_delete` removes the List's file because Slack has no List-delete method | `slackLists.*`, `files.delete` |
 
-Wherever a tool takes a channel, it accepts an ID, `#channel-name`, or `@user` for that user's DM. `conversations_add_message`, `conversations_preview_message` and `schedule_message` also accept `@a,@b` for a group DM with those users (it needs the `mpim:write` scope; Slack returns the existing group DM when one exists). Only those three tools open a DM that does not exist yet; read tools and `conversations_update_message` fail instead. A preview's hash covers the resolved channel, `thread_ts`, `content_type` and the exact text; pending previews are held in memory, so a server restart drops them. A user is matched by ID, handle, then display or real name, and an ambiguous name is refused. Paging cursors carry the original window and page size. Tool names and parameters match [korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server) for the overlapping tools, so existing prompts and permission rules keep working.
+Wherever a tool takes a channel, it accepts an ID, `#channel-name`, or `@user` for that user's DM. `conversations_add_message`, `conversations_preview_message`, `schedule_message`, `files_upload_preview` and `files_upload` also accept `@a,@b` for a group DM with those users (it needs the `mpim:write` scope; Slack returns the existing group DM when one exists). Only those five tools open a DM that does not exist yet; read tools and `conversations_update_message` fail instead. A preview's hash covers the resolved channel, `thread_ts`, `content_type` and the exact text; an upload preview's hash covers the resolved channel, `thread_ts`, the file name, `title`, `initial_comment` and the SHA-256 of the file's bytes, so editing the file after its preview makes `files_upload` refuse it. `files_upload` cannot run without a preview. `file_path` is an absolute path on the machine running the server, and an empty file is refused. Pending previews are held in memory, so a server restart drops them. A user is matched by ID, handle, then display or real name, and an ambiguous name is refused. Paging cursors carry the original window and page size. Tool names and parameters match [korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server) for the overlapping tools, so existing prompts and permission rules keep working.
 
 ## Message checks
 
-Before any text is sent, `conversations_add_message`, `conversations_preview_message`, `conversations_update_message` and `schedule_message` check it locally. A text that would render wrongly is refused before any Slack call is made; the refusal lists what is wrong and carries the corrected text to retry with. A message sent as `blocks` is not checked.
+Before any text is sent, `conversations_add_message`, `conversations_preview_message`, `conversations_update_message` and `schedule_message` check it locally. A text that would render wrongly is refused before any Slack call is made; the refusal lists what is wrong and carries the corrected text to retry with. A message sent as `blocks` is not checked. An upload's `initial_comment` gets the mentions check and, when turned on, `paragraphs`; Slack's upload methods take no markdown flag, so the dialect and `plain-markup` checks do not apply to it.
 
 | Check | When | Refuses |
 |---|---|---|
@@ -90,8 +92,8 @@ It reads the text from `FILE` or standard input and exits 0 (passes), 1 (refused
 
 ## Security
 
-- The token is read from `SLACK_USER_TOKEN` only, sent only in the `Authorization` header to `slack.com/api/` and, for `canvas_read`, to `files.slack.com` over HTTPS (any other file URL is refused and redirects are not followed). It is never logged or included in errors.
-- Posting tools act as you. Gate them in your MCP client (for Claude Code: `permissions.ask` on `mcp__slack__conversations_add_message`, `schedule_message`, `canvas_create`, `canvas_edit`, `list_create`, `list_item_create`, `list_items_update`, `delete_scheduled_message`, `reactions_*`).
+- The token is read from `SLACK_USER_TOKEN` only, sent only in the `Authorization` header to `slack.com/api/` and, for `canvas_read`, to `files.slack.com` over HTTPS (any other file URL is refused and redirects are not followed). An upload's bytes go to the `files.slack.com` URL Slack returns, without the token; any other upload URL is refused. It is never logged or included in errors.
+- Posting tools act as you. Gate them in your MCP client (for Claude Code: `permissions.ask` on `mcp__slack__conversations_add_message`, `files_upload`, `files_upload_preview`, `schedule_message`, `canvas_create`, `canvas_edit`, `list_create`, `list_item_create`, `list_items_update`, `delete_scheduled_message`, `reactions_*`).
 - No telemetry, no disk cache; user and channel directories live in memory for the process lifetime.
 - Tools run in worker threads, so a slow Slack call or a rate-limit wait never blocks the MCP connection.
 

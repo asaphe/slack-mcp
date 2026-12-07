@@ -43,6 +43,10 @@ class FakeSlack:
         }
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.host == "files.slack.com" and request.url.path.startswith("/upload/"):
+            self.calls.append(("upload", {"url": str(request.url), "body": request.content, **request.headers}))
+            answer = self.responses.get("upload", lambda req: httpx.Response(200, text=f"OK - {len(req.content)}"))
+            return answer(request)
         method = request.url.path.rsplit("/", 1)[-1]
         assert request.headers["Authorization"] == f"Bearer {TOKEN}"
         if request.headers.get("content-type", "").startswith("application/json"):
@@ -364,6 +368,188 @@ def test_preview_plain_text_keeps_mrkdwn_off(fake):
     server.conversations_preview_message("C01GEN", "*literal*", content_type="text/plain")
     draft = fake.last("chat.postMessage")
     assert draft["mrkdwn"] == "false" and draft["text"].startswith("DRAFT → C01GEN (C01GEN) · preview_hash ")
+
+
+REPORT = b"<html><body><h1>Weekly report</h1></body></html>\n"
+
+
+def upload_env(fake, tmp_path, content=REPORT):
+    preview_env(fake)
+    fake.responses["files.getUploadURLExternal"] = {"upload_url": "https://files.slack.com/upload/v1/ABC", "file_id": "F0UP"}
+    fake.responses["files.completeUploadExternal"] = lambda body: httpx.Response(
+        200, json={"ok": True, "files": [{"id": "F0UP", "permalink": "https://x.slack.com/files/U01ALICE/F0UP/report.html"}]}
+    )
+    path = tmp_path / "report.html"
+    path.write_bytes(content)
+    return str(path)
+
+
+def preview_upload(path, channel="#general", **kwargs):
+    out = server.files_upload_preview(channel, path, **kwargs)
+    return out.split("preview_hash=")[1].split(":")[0]
+
+
+def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path, thread_ts="1.1", title="Weekly", initial_comment="Report attached.")
+    draft = fake.last("files.completeUploadExternal")
+    assert draft == {
+        "files": [{"id": "F0UP", "title": "Weekly"}],
+        "channel_id": "D0SELF",
+        "initial_comment": f"DRAFT → #general (C01GEN), thread 1.1 · preview_hash {digest}\n\nReport attached.",
+    }
+    out = server.files_upload("#general", path, digest, thread_ts="1.1", title="Weekly", initial_comment="Report attached.")
+    assert fake.last("files.getUploadURLExternal") == {"filename": "report.html", "length": str(len(REPORT))}
+    upload = fake.last("upload")
+    assert upload["body"] == REPORT and upload["content-type"] == "application/octet-stream"
+    assert "authorization" not in upload
+    assert fake.last("files.completeUploadExternal") == {
+        "files": [{"id": "F0UP", "title": "Weekly"}],
+        "channel_id": "C01GEN",
+        "thread_ts": "1.1",
+        "initial_comment": "Report attached.",
+    }
+    assert out == "Uploaded report.html to C01GEN in thread 1.1 (file F0UP, https://x.slack.com/files/U01ALICE/F0UP/report.html)"
+
+
+def test_upload_title_defaults_to_the_file_name(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    server.files_upload("#general", path, preview_upload(path))
+    body = fake.last("files.completeUploadExternal")
+    assert body == {"files": [{"id": "F0UP", "title": "report.html"}], "channel_id": "C01GEN"}
+
+
+def uploads(fake):
+    return [m for m, _ in fake.calls if m in ("files.getUploadURLExternal", "upload", "files.completeUploadExternal")]
+
+
+def test_upload_refused_without_a_matching_preview(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    with pytest.raises(SlackError, match="does not match"):
+        server.files_upload("#general", path, "0" * 16)
+    assert uploads(fake) == []
+
+
+def test_upload_refused_when_the_file_changed_after_the_preview(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path)
+    fake.calls.clear()
+    (tmp_path / "report.html").write_bytes(REPORT.replace(b"Weekly", b"Daily"))
+    with pytest.raises(SlackError, match="does not match"):
+        server.files_upload("#general", path, digest)
+    assert uploads(fake) == []
+    assert digest in server._previews
+
+
+def test_upload_refused_when_target_or_sharing_changed_and_on_second_send(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path, initial_comment="see this")
+    renamed = tmp_path / "other.html"
+    renamed.write_bytes(REPORT)
+    fake.calls.clear()
+    for channel, file_path, kwargs in (
+        ("C02OPS", path, {"initial_comment": "see this"}),
+        ("#general", str(renamed), {"initial_comment": "see this"}),
+        ("#general", path, {"initial_comment": "see this!"}),
+        ("#general", path, {"initial_comment": "see this", "thread_ts": "1.1"}),
+        ("#general", path, {"initial_comment": "see this", "title": "Other"}),
+    ):
+        with pytest.raises(SlackError, match="does not match"):
+            server.files_upload(channel, file_path, digest, **kwargs)
+    assert uploads(fake) == []
+    server.files_upload("#general", path, digest, initial_comment="see this")
+    with pytest.raises(SlackError, match="does not match"):
+        server.files_upload("#general", path, digest, initial_comment="see this")
+    with pytest.raises(SlackError, match="does not match"):
+        server.conversations_add_message("#general", text="see this", preview_hash=digest)
+
+
+def test_a_message_preview_cannot_send_a_file(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    out = server.conversations_preview_message("#general", "draft")
+    digest = out.split("preview_hash=")[1].split(":")[0]
+    fake.calls.clear()
+    with pytest.raises(SlackError, match="does not match"):
+        server.files_upload("#general", path, digest)
+    assert uploads(fake) == []
+
+
+def test_preview_hash_is_required_to_upload():
+    params = inspect.signature(server.files_upload).parameters
+    assert params["preview_hash"].default is inspect.Parameter.empty
+    tool = next(t for t in anyio.run(server.mcp.list_tools) if t.name == "files_upload")
+    assert "preview_hash" in tool.input_schema["required"]
+
+
+def test_failed_upload_keeps_the_preview(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path)
+    fake.responses["files.completeUploadExternal"] = lambda body: httpx.Response(
+        200, json={"ok": False, "error": "not_in_channel"}
+    )
+    with pytest.raises(SlackError, match="not_in_channel"):
+        server.files_upload("#general", path, digest)
+    assert digest in server._previews
+    fake.responses["upload"] = lambda req: httpx.Response(500)
+    with pytest.raises(SlackError, match="HTTP 500"):
+        server.files_upload("#general", path, digest)
+    assert digest in server._previews
+
+
+def test_upload_transport_error_spends_the_preview(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path)
+
+    def timeout(body):
+        raise httpx.ReadTimeout("timed out")
+
+    fake.responses["files.completeUploadExternal"] = timeout
+    with pytest.raises(httpx.ReadTimeout):
+        server.files_upload("#general", path, digest)
+    assert digest not in server._previews
+
+
+def test_upload_url_off_the_slack_file_host_is_refused(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    for url in ("https://evil.example/upload/v1/ABC", "http://files.slack.com/upload/v1/ABC"):
+        fake.responses["files.getUploadURLExternal"] = {"upload_url": url, "file_id": "F0UP"}
+        with pytest.raises(SlackError, match="non-Slack URL"):
+            server.files_upload_preview("#general", path)
+    assert not [m for m, _ in fake.calls if m in ("upload", "files.completeUploadExternal")]
+
+
+def test_unusable_file_is_refused_before_any_slack_call(fake, tmp_path):
+    empty = tmp_path / "empty.csv"
+    empty.write_bytes(b"")
+    for file_path, error in (
+        ("report.html", "absolute path"),
+        (str(tmp_path / "missing.csv"), "no such file"),
+        (str(tmp_path), "no such file"),
+        (str(empty), "empty file"),
+    ):
+        with pytest.raises(SlackError, match=error):
+            server.files_upload_preview("#general", file_path)
+        with pytest.raises(SlackError, match=error):
+            server.files_upload("#general", file_path, "0" * 16)
+    assert fake.calls == []
+
+
+def test_upload_comment_is_checked_before_any_slack_call(fake, monkeypatch, tmp_path):
+    path = upload_env(fake, tmp_path)
+    fake.calls.clear()
+    with pytest.raises(SlackError, match="slack-mcp message check"):
+        server.files_upload_preview("#general", path, initial_comment="Ping @platform about it.")
+    monkeypatch.setenv("SLACK_MCP_STYLE", "paragraphs,plain-markup")
+    with pytest.raises(SlackError, match="paragraph 1 is 28 words / 7 sentences"):
+        server.files_upload_preview("#general", path, initial_comment=" ".join(["This sentence is filler."] * 7))
+    assert fake.calls == []
+    preview_upload(path, initial_comment="**Q4** numbers")
+
+
+def test_upload_tool_annotations():
+    tools = {t.name: t.annotations for t in anyio.run(server.mcp.list_tools)}
+    assert tools["files_upload"].destructive_hint is True
+    assert tools["files_upload_preview"].read_only_hint is False and tools["files_upload_preview"].destructive_hint is False
 
 
 def test_at_user_id_resolves_without_directory(fake):
