@@ -101,8 +101,8 @@ def mention_issues(masked: str, backticked: bool = True) -> list[Issue]:
     return [
         Issue(
             "mention",
-            f"bare mention(s) {', '.join(names[:6])} notify no one: a user needs <@U…> (users_search), a group "
-            f"<!subteam^S…> (usergroups_list); {fallback}{hint}",
+            f"bare mention(s) {', '.join(names[:6])} notify no one: use <@handle> or <@Full Name> for a user, "
+            f"<!subteam^S…> for a group; {fallback}{hint}",
         )
     ]
 
