@@ -16,6 +16,9 @@ from typing import Any
 import httpx
 from mcp.server.mcpserver.exceptions import ToolError
 
+from .checks import CODE
+
+CODE_OR_MENTION = re.compile(CODE.pattern + r"|<@(?P<mention>[^<>\n]+)>")
 API = "https://slack.com/api/"
 FILES_HOST = "files.slack.com"
 MAX_RETRIES = 2
@@ -62,8 +65,8 @@ class Slack:
             data.pop("response_metadata", None)
         return data
 
-    def paginate(self, method: str, key: str, **params: Any) -> list[dict]:
-        items: list[dict] = []
+    def paginate(self, method: str, key: str, **params: Any) -> list[Any]:
+        items: list[Any] = []
         cursor = None
         while True:
             data = self.call(method, cursor=cursor, **params)
@@ -223,8 +226,97 @@ class Slack:
                 return dm
             if not open_dm:
                 raise SlackError(f"no DM with {raw} exists yet")
-            return self.call("conversations.open", users=user_id)["channel"]["id"]
+            dm = self.call("conversations.open", users=user_id)["channel"]["id"]
+            with self._lock:
+                self._ims = {**(self._ims or {}), user_id: dm}
+            return dm
         return raw
+
+    def _person(self, user_id: str) -> tuple[str, str]:
+        """Return the display label and a name that resolves back to this user."""
+        handle, real = self.user_label(user_id)
+        if handle == user_id and real == user_id:
+            raise SlackError("user not found")
+        if real:
+            try:
+                if self.resolve_user(real) == user_id:
+                    return real, real
+            except SlackError:
+                pass
+        return real or handle, handle
+
+    def _destination(self, channel_id: str) -> tuple[str, str | None]:
+        """Return the label and suggested input, even when only the original ID is available."""
+        try:
+            channel = (self._channels or {}).get(channel_id)
+            if channel is None:
+                peer = next((uid for uid, dm in (self._ims or {}).items() if dm == channel_id), None)
+                if peer:
+                    channel = {"is_im": True, "user": peer}
+                else:
+                    channel = self.call("conversations.info", channel=channel_id)["channel"]
+            if channel.get("is_mpim"):
+                members = channel.get("members") or self.paginate("conversations.members", "members", channel=channel_id)
+                me = self.me()
+                people = [self._person(uid) for uid in members if uid != me]
+                if not people:
+                    return channel_id, None
+                return "group DM with " + ", ".join(label for label, _ in people), ",".join("@" + name for _, name in people)
+            if channel.get("is_im"):
+                label, name = self._person(channel["user"])
+                return f"DM with {label}", f"@{name}"
+            visibility = "private" if channel.get("is_private") else "public"
+            if channel.get("is_ext_shared"):
+                visibility = "externally shared"
+            name = "#" + channel["name"]
+            return f"{name} ({visibility} channel)", name
+        except Exception:
+            # A lookup failure must never turn a completed write into an apparent failure.
+            return channel_id, None
+
+    def destination(self, channel_id: str) -> str:
+        return self._destination(channel_id)[0]
+
+    def require_named_destination(self, raw: str) -> None:
+        raw = raw.strip()
+        if raw.startswith("#"):
+            return
+        if raw.startswith("@"):
+            for part in raw.split(","):
+                user_id = part.strip().removeprefix("<@").removesuffix(">").removeprefix("@")
+                if re.fullmatch(r"[UW][A-Z0-9]+", user_id):
+                    self._refuse_user_id(user_id, mention=False)
+            return
+        if re.fullmatch(r"[UW][A-Z0-9]+", raw):
+            self._refuse_user_id(raw, mention=False)
+        label, suggestion = self._destination(raw)
+        if suggestion:
+            raise SlackError(f"{raw} is {label}; pass {suggestion!r}")
+        raise SlackError(f"Cannot identify {raw}; pass #channel-name or @handle")
+
+    def _refuse_user_id(self, user_id: str, *, mention: bool) -> None:
+        try:
+            label, name = self._person(user_id)
+        except Exception as error:
+            hint = "write <@handle>" if mention else "pass '@handle'"
+            raise SlackError(f"Cannot identify {user_id}; {hint}") from error
+        if mention:
+            raise SlackError(f"<@{user_id}> is {label}; write <@{name}>")
+        raise SlackError(f"{user_id} is {label}; pass '@{name}'")
+
+    def resolve_mentions(self, text: str, *, require_names: bool) -> str:
+        def replace(match: re.Match[str]) -> str:
+            raw = match["mention"]
+            if raw is None:
+                return match[0]
+            user_id = raw.partition("|")[0].strip().removeprefix("@")
+            if re.fullmatch(r"[UW][A-Z0-9]+", user_id):
+                if require_names:
+                    self._refuse_user_id(user_id, mention=True)
+                return match[0]
+            return f"<@{self.resolve_user(raw)}>"
+
+        return CODE_OR_MENTION.sub(replace, text)
 
     def readable(self, text: str) -> str:
         """Replace <@U…> and <#C…|name> mentions with @handle and #name."""

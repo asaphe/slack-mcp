@@ -65,6 +65,7 @@ class FakeSlack:
 
 @pytest.fixture
 def fake(monkeypatch):
+    monkeypatch.delenv("SLACK_MCP_REQUIRE_NAMES", raising=False)
     f = FakeSlack()
     monkeypatch.setattr(server, "_slack", Slack(TOKEN, transport=httpx.MockTransport(f), sleep=lambda _: None))
     return f
@@ -76,7 +77,8 @@ def test_markdown_message_uses_native_markdown_and_disables_unfurl(fake):
     body = fake.last("chat.postMessage")
     assert body == {"channel": "C01GEN", "unfurl_links": "false", "unfurl_media": "false", "markdown_text": "**hi**\n- a"}
     assert "text" not in body and "blocks" not in body
-    assert out == "Posted to C01GEN (ts=1.2)"
+    assert out == "Posted to #general (public channel) [C01GEN] (ts=1.2)"
+    assert not [m for m, _ in fake.calls if m == "conversations.info"]
 
 
 def test_plain_text_message_turns_off_mrkdwn(fake):
@@ -104,6 +106,8 @@ def test_at_user_reuses_existing_dm(fake):
         200, json={"ok": True, "channels": [{"id": "D9BOB", "user": "U02BOB"}] if body.get("types") == "im" else CHANNELS}
     )
     assert server.slack().resolve_channel("@bob") == "D9BOB"
+    assert server.slack().destination("D9BOB") == "DM with Bob Roe"
+    assert not [m for m, _ in fake.calls if m == "conversations.info"]
     assert not [c for c in fake.calls if c[0] == "conversations.open"]
 
 
@@ -131,6 +135,144 @@ def test_unknown_channel_refreshes_once_then_fails(fake):
     with pytest.raises(SlackError, match="#nope not found"):
         server.slack().resolve_channel("#nope")
     assert [c[0] for c in fake.calls].count("conversations.list") == 2
+
+
+@pytest.mark.parametrize(
+    ("channel", "expected"),
+    [
+        ({"name": "sample"}, "#sample (public channel)"),
+        ({"name": "sample", "is_private": True}, "#sample (private channel)"),
+        ({"name": "sample", "is_ext_shared": True}, "#sample (externally shared channel)"),
+        ({"is_im": True, "user": "U02BOB"}, "DM with Bob Roe"),
+        ({"is_mpim": True, "members": ["U01ALICE", "U0SELF", "U02BOB"]}, "group DM with Alice Doe, Bob Roe"),
+    ],
+)
+def test_destination_on_directory_miss(fake, channel, expected):
+    fake.responses["conversations.info"] = {"channel": channel}
+    fake.responses["auth.test"] = {"user_id": "U0SELF"}
+    assert server.slack().destination("G0TEST") == expected
+    assert fake.last("conversations.info") == {"channel": "G0TEST"}
+
+
+def test_group_destination_fetches_all_members_when_info_omits_them(fake):
+    fake.responses["conversations.info"] = {"channel": {"is_mpim": True, "is_private": True, "name": "mpdm-sample"}}
+    fake.responses["auth.test"] = {"user_id": "U0SELF"}
+    pages = iter(
+        [
+            {"members": ["U0SELF", "U02BOB"], "response_metadata": {"next_cursor": "more"}},
+            {"members": ["U01ALICE"]},
+        ]
+    )
+    fake.responses["conversations.members"] = lambda body: httpx.Response(200, json={"ok": True, **next(pages)})
+    assert server.slack().destination("G0TEST") == "group DM with Bob Roe, Alice Doe"
+    assert fake.last("conversations.members") == {"channel": "G0TEST", "cursor": "more"}
+
+
+@pytest.mark.parametrize("target", ["@U01ALICE", "@bob, @U01ALICE", "@bob, <@U01ALICE>"])
+def test_require_names_rejects_dm_user_ids_before_open(fake, monkeypatch, target):
+    monkeypatch.setenv("SLACK_MCP_REQUIRE_NAMES", "1")
+    with pytest.raises(SlackError, match="pass '@Alice Doe'"):
+        server.conversations_preview_message(target, "hi")
+    assert [method for method, _ in fake.calls] == ["users.list"]
+
+
+def test_require_names_suggests_handle_for_ambiguous_dm_name(fake, monkeypatch):
+    monkeypatch.setenv("SLACK_MCP_REQUIRE_NAMES", "true")
+    fake.responses["conversations.info"] = {"channel": {"is_im": True, "user": "U02BOB"}}
+    fake.responses["users.list"] = {"members": [{**user, "real_name": "Duplicate Name"} for user in USERS]}
+    with pytest.raises(SlackError) as error:
+        server.reactions_add("D0TEST", "1.2", "eyes")
+    assert str(error.value) == "D0TEST is DM with Duplicate Name; pass '@bob'"
+    assert [method for method, _ in fake.calls] == ["conversations.info", "users.list"]
+
+
+def test_destination_lookup_failure_does_not_hide_a_successful_post(fake):
+    def timeout(body):
+        raise httpx.ReadTimeout("timed out")
+
+    fake.responses["conversations.info"] = timeout
+    fake.responses["chat.postMessage"] = {"channel": "C0TEST", "ts": "3.4"}
+    assert server.conversations_add_message("C0TEST", text="hi") == "Posted to C0TEST (ts=3.4)"
+    assert [method for method, _ in fake.calls] == ["chat.postMessage", "conversations.info"]
+
+
+def test_mentions_only_change_in_prose(fake):
+    fake.responses["chat.update"] = {"channel": "C01GEN", "ts": "1.2"}
+    literal = "<@U02BOB> <@W0TEST> <!subteam^S0TEST> <!here> `<@unknown>`\n```py\n<@missing>\n```\n"
+    server.conversations_update_message("#general", "1.2", f"<@Bob Roe> {literal}<@alice>")
+    assert fake.last("chat.update")["markdown_text"] == f"<@U02BOB> {literal}<@U01ALICE>"
+    server.schedule_message("#general", "1800000000", "<@bob>", content_type="text/plain")
+    assert fake.last("chat.scheduleMessage")["text"] == "<@U02BOB>"
+
+
+@pytest.mark.parametrize(("name", "error"), [("Duplicate Name", "ambiguous"), ("missing", "not found")])
+def test_unresolved_mention_never_opens_or_posts(fake, name, error):
+    fake.responses["users.list"] = {"members": [{**user, "real_name": "Duplicate Name"} for user in USERS]}
+    with pytest.raises(SlackError, match=error):
+        server.conversations_add_message("@bob", text=f"<@{name}>")
+    assert [method for method, _ in fake.calls] == ["users.list"]
+
+
+def test_named_preview_and_send_use_resolved_text(fake, monkeypatch):
+    preview_env(fake)
+    monkeypatch.setenv("SLACK_MCP_REQUIRE_NAMES", "true")
+    text = "Hi <@Bob Roe> `<@U02BOB>`\n~~~\n<@W0TEST>\n~~~"
+    expected = "Hi <@U02BOB> `<@U02BOB>`\n~~~\n<@W0TEST>\n~~~"
+    out = server.conversations_preview_message("#general", text, thread_ts="1.2")
+    digest = out.split("preview_hash=")[1].split(":")[0]
+    assert fake.last("chat.postMessage")["markdown_text"].endswith("\n\n" + expected)
+    result = server.conversations_add_message("#general", text, thread_ts="1.2", preview_hash=digest)
+    assert result == "Posted to #general (public channel) [C01GEN], thread 1.2 (ts=9.9)"
+    assert fake.last("chat.postMessage")["markdown_text"] == expected
+
+
+def test_upload_preview_and_send_use_resolved_comment(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    out = server.files_upload_preview("#general", path, initial_comment="For <@bob>")
+    assert "#general (public channel) [C01GEN]" in out
+    assert fake.last("files.completeUploadExternal")["initial_comment"].endswith("\n\nFor <@U02BOB>")
+    digest = out.split("preview_hash=")[1].split(":")[0]
+    server.files_upload("#general", path, initial_comment="For <@bob>", preview_hash=digest)
+    assert fake.last("files.completeUploadExternal")["initial_comment"] == "For <@U02BOB>"
+
+
+WRITE_CASES = [
+    (server.conversations_add_message, {"text": "hi"}),
+    (server.conversations_preview_message, {"text": "hi"}),
+    (server.conversations_update_message, {"timestamp": "1.2", "text": "hi"}),
+    (server.conversations_delete_message, {"timestamp": "1.2"}),
+    (server.schedule_message, {"post_at": "1800000000", "text": "hi"}),
+    (server.delete_scheduled_message, {"scheduled_message_id": "Q0TEST"}),
+    (server.reactions_add, {"timestamp": "1.2", "emoji": "eyes"}),
+    (server.reactions_remove, {"timestamp": "1.2", "emoji": "eyes"}),
+    (server.files_upload, {"initial_comment": "hi"}),
+    (server.files_upload_preview, {"initial_comment": "hi"}),
+]
+
+
+@pytest.mark.parametrize(("tool", "kwargs"), WRITE_CASES)
+def test_require_names_rejects_destination_before_any_write(fake, monkeypatch, tmp_path, tool, kwargs):
+    monkeypatch.setenv("SLACK_MCP_REQUIRE_NAMES", "1")
+    fake.responses["conversations.info"] = {"channel": CHANNELS[0]}
+    if "initial_comment" in kwargs:
+        kwargs = {**kwargs, "file_path": upload_env(fake, tmp_path)}
+    with pytest.raises(SlackError) as error:
+        tool("C01GEN", **kwargs)
+    assert str(error.value) == "C01GEN is #general (public channel); pass '#general'"
+    assert [method for method, _ in fake.calls] == ["conversations.info"]
+
+
+@pytest.mark.parametrize(("tool", "kwargs"), [(fn, kw) for fn, kw in WRITE_CASES if "text" in kw or "initial_comment" in kw])
+def test_require_names_rejects_id_mention_before_any_write(fake, monkeypatch, tmp_path, tool, kwargs):
+    monkeypatch.setenv("SLACK_MCP_REQUIRE_NAMES", "true")
+    if "initial_comment" in kwargs:
+        kwargs = {**kwargs, "initial_comment": "<@U02BOB>", "file_path": upload_env(fake, tmp_path)}
+    else:
+        kwargs = {**kwargs, "text": "<@U02BOB>"}
+    with pytest.raises(SlackError) as error:
+        tool("@bob", **kwargs)
+    assert str(error.value) == "<@U02BOB> is Bob Roe; write <@Bob Roe>"
+    assert [method for method, _ in fake.calls] == ["users.list"]
 
 
 def test_history_resolves_names_and_sets_cursor(fake):
@@ -245,12 +387,14 @@ def test_usergroups_me_lists_only_my_groups(fake):
 
 
 def test_reaction_strips_colons(fake):
-    server.reactions_add("C01GEN", "1.2", ":eyes:")
+    assert server.reactions_add("#general", "1.2", ":eyes:").endswith("in #general (public channel) [C01GEN]")
+    assert server.reactions_remove("#general", "1.2", "eyes").endswith("in #general (public channel) [C01GEN]")
     assert fake.last("reactions.add") == {"channel": "C01GEN", "timestamp": "1.2", "name": "eyes"}
 
 
 def test_delete_tools_call_their_methods(fake):
-    server.conversations_delete_message("C01GEN", "1.2")
+    fake.responses["chat.delete"] = {"ts": "1.2"}
+    assert server.conversations_delete_message("#general", "1.2") == {"ts": "1.2", "destination": "#general (public channel)"}
     server.canvas_delete("F1")
     server.list_item_delete("F2", "Rec1")
     server.list_delete("F2")
@@ -267,7 +411,7 @@ def test_update_message_sends_markdown_text(fake):
     fake.responses["chat.update"] = {"channel": "C01GEN", "ts": "1.2"}
     out = server.conversations_update_message("#general", "1.2", "**fixed**")
     assert fake.last("chat.update") == {"channel": "C01GEN", "ts": "1.2", "markdown_text": "**fixed**"}
-    assert out == "Updated C01GEN (ts=1.2)"
+    assert out == "Updated #general (public channel) [C01GEN] (ts=1.2)"
     server.conversations_update_message("C01GEN", "1.2", "plain", content_type="text/plain")
     assert fake.last("chat.update") == {"channel": "C01GEN", "ts": "1.2", "text": "plain"}
     tools = {t.name: t.annotations for t in anyio.run(server.mcp.list_tools)}
@@ -281,7 +425,10 @@ def test_update_message_never_opens_a_dm(fake):
 
 
 def test_schedule_message_defaults_to_markdown(fake):
-    server.schedule_message("C01GEN", "1800000000", "**hi**")
+    fake.responses["chat.scheduleMessage"] = {"scheduled_message_id": "Q0TEST"}
+    result = server.schedule_message("#general", "1800000000", "**hi**")
+    assert result == {"scheduled_message_id": "Q0TEST", "destination": "#general (public channel)"}
+    assert server.delete_scheduled_message("#general", "Q0TEST") == {"destination": "#general (public channel)"}
     body = fake.last("chat.scheduleMessage")
     assert body["markdown_text"] == "**hi**" and "text" not in body
     server.schedule_message("C01GEN", "1800000000", "hi", content_type="text/plain")
@@ -304,7 +451,9 @@ def test_preview_posts_draft_to_self_dm_and_hash_sends_identical_bytes(fake):
     draft = fake.last("chat.postMessage")
     digest = out.split("preview_hash=")[1].split(":")[0]
     assert draft["channel"] == "D0SELF"
-    assert draft["markdown_text"] == f"**DRAFT → #general (C01GEN), thread 1.1 · preview_hash {digest}**\n\n**Update**\n- a"
+    where = "#general (public channel) [C01GEN], thread 1.1"
+    assert where in out
+    assert draft["markdown_text"] == f"**DRAFT → {where} · preview_hash {digest}**\n\n**Update**\n- a"
     server.conversations_add_message("#general", text="**Update**\n- a", thread_ts="1.1", preview_hash=digest)
     sent = fake.last("chat.postMessage")
     assert sent == {
@@ -367,7 +516,7 @@ def test_preview_plain_text_keeps_mrkdwn_off(fake):
     preview_env(fake)
     server.conversations_preview_message("C01GEN", "*literal*", content_type="text/plain")
     draft = fake.last("chat.postMessage")
-    assert draft["mrkdwn"] == "false" and draft["text"].startswith("DRAFT → C01GEN (C01GEN) · preview_hash ")
+    assert draft["mrkdwn"] == "false" and draft["text"].startswith("DRAFT → C01GEN · preview_hash ")
 
 
 REPORT = b"<html><body><h1>Weekly report</h1></body></html>\n"
@@ -396,7 +545,7 @@ def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, t
     assert draft == {
         "files": [{"id": "F0UP", "title": "Weekly"}],
         "channel_id": "D0SELF",
-        "initial_comment": f"DRAFT → #general (C01GEN), thread 1.1 · preview_hash {digest}\n\nReport attached.",
+        "initial_comment": f"DRAFT → #general (public channel) [C01GEN], thread 1.1 · preview_hash {digest}\n\nReport attached.",
     }
     out = server.files_upload(
         "#general", path, preview_hash=digest, thread_ts="1.1", title="Weekly", initial_comment="Report attached."
@@ -411,7 +560,10 @@ def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, t
         "thread_ts": "1.1",
         "initial_comment": "Report attached.",
     }
-    assert out == "Uploaded report.html to C01GEN in thread 1.1 (file F0UP, https://x.slack.com/files/U01ALICE/F0UP/report.html)"
+    assert out == (
+        "Uploaded report.html to #general (public channel) [C01GEN], thread 1.1 "
+        "(file F0UP, https://x.slack.com/files/U01ALICE/F0UP/report.html)"
+    )
 
 
 def test_upload_title_defaults_to_the_file_name(fake, tmp_path):
@@ -482,7 +634,7 @@ def test_upload_without_a_preview_goes_straight_to_the_target(fake, tmp_path):
     assert [m for m, _ in fake.calls if m == "files.completeUploadExternal"] == ["files.completeUploadExternal"]
     assert fake.last("files.completeUploadExternal")["channel_id"] == "C01GEN"
     assert fake.last("upload")["body"] == REPORT
-    assert out.startswith("Uploaded report.html to C01GEN (file F0UP")
+    assert out.startswith("Uploaded report.html to #general (public channel) [C01GEN] (file F0UP")
     tool = next(t for t in anyio.run(server.mcp.list_tools) if t.name == "files_upload")
     assert tool.input_schema["required"] == ["channel_id", "file_path"]
 

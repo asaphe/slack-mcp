@@ -188,6 +188,20 @@ def check_text(text: str, content_type: str) -> None:
         raise SlackError(refusal(result))
 
 
+def prepare_write(s: Slack, raw: str, text: str = "", *, open_dm: bool = False) -> tuple[str, str]:
+    require_names = os.environ.get("SLACK_MCP_REQUIRE_NAMES", "").strip().lower() in {"1", "true"}
+    if require_names:
+        s.require_named_destination(raw)
+    resolved = s.resolve_mentions(text, require_names=require_names)
+    return s.resolve_channel(raw, open_dm=open_dm), resolved
+
+
+def destination_text(s: Slack, channel: str, thread_ts: str | None = None) -> str:
+    label = s.destination(channel)
+    where = f"{label} [{channel}]" if label != channel else channel
+    return f"{where}, thread {thread_ts}" if thread_ts else where
+
+
 def check_thread_ts(thread_ts: str | None) -> None:
     if thread_ts and "." not in thread_ts:
         raise SlackError("thread_ts must look like 1234567890.123456")
@@ -228,7 +242,9 @@ def conversations_add_message(
     """Post a message as you. content_type: 'text/markdown' (standard markdown, rendered by Slack) or 'text/plain'.
     blocks: a Block Kit array, which takes precedence; text then becomes the notification fallback.
     preview_hash: from conversations_preview_message; the post is refused unless channel, thread_ts, content_type
-    and text are exactly what was previewed, and each preview sends once. Link and media unfurling is off."""
+    and text are exactly what was previewed, and each preview sends once. Link and media unfurling is off.
+    Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
+    SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
     if isinstance(blocks, str):
         try:
@@ -240,7 +256,9 @@ def conversations_add_message(
     if text is not None and not blocks:
         check_text(text, content_type)
     s = slack()
-    channel = s.resolve_channel(channel_id, open_dm=True)
+    channel, resolved = prepare_write(s, channel_id, text or "", open_dm=True)
+    if text is not None:
+        text = resolved
     args: dict[str, Any] = {"channel": channel, "thread_ts": thread_ts, "unfurl_links": False, "unfurl_media": False}
     if preview_hash is not None:
         if blocks or text is None:
@@ -258,8 +276,7 @@ def conversations_add_message(
             with _previews_lock:
                 _previews.add(preview_hash)
         raise
-    where = f" in thread {thread_ts}" if thread_ts else ""
-    return f"Posted to {data['channel']}{where} (ts={data['ts']})"
+    return f"Posted to {destination_text(s, data['channel'], thread_ts)} (ts={data['ts']})"
 
 
 @tool(WRITE)
@@ -271,13 +288,15 @@ def conversations_preview_message(
 ) -> str:
     """Post a DRAFT of a message to your own DM, exactly as it would render, and return its preview_hash.
     Sending it is conversations_add_message with the same channel_id, text, thread_ts and content_type plus
-    preview_hash, which refuses anything but those exact bytes. Previews live until the server restarts."""
+    preview_hash, which refuses anything but those exact bytes. Previews live until the server restarts.
+    Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
+    SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
     check_text(text, content_type)
     s = slack()
-    channel = s.resolve_channel(channel_id, open_dm=True)
+    channel, text = prepare_write(s, channel_id, text, open_dm=True)
     digest = payload_hash(channel, thread_ts, content_type, text)
-    where = f"{channel_id.strip()} ({channel})" + (f", thread {thread_ts}" if thread_ts else "")
+    where = destination_text(s, channel, thread_ts)
     header = f"DRAFT → {where} · preview_hash {digest}"
     header = f"**{header}**" if content_type == "text/markdown" else header
     self_dm = s.resolve_channel(f"@{s.me()}", open_dm=True)
@@ -291,7 +310,7 @@ def conversations_preview_message(
     with _previews_lock:
         _previews.add(digest)
     return (
-        f"Previewed in your DM {self_dm} (ts={data['ts']}). preview_hash={digest}: after approval, call "
+        f"Previewed for {where} in your DM [{self_dm}] (ts={data['ts']}). preview_hash={digest}: after approval, call "
         f"conversations_add_message with the same channel_id, text, thread_ts and content_type plus this preview_hash."
     )
 
@@ -353,13 +372,15 @@ def files_upload_preview(
     """Upload a DRAFT of a file to your own DM, with the comment it would carry, and return its preview_hash.
     file_path: an absolute path on the machine running this server. Sending it is files_upload with the same
     channel_id, file_path, thread_ts, title and initial_comment plus preview_hash; it refuses the upload if any of
-    them or the file's bytes changed since the preview. Previews live until the server restarts."""
+    them or the file's bytes changed since the preview. Previews live until the server restarts.
+    Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
+    SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
     filename, content = read_upload(file_path, initial_comment)
     s = slack()
-    channel = s.resolve_channel(channel_id, open_dm=True)
+    channel, initial_comment = prepare_write(s, channel_id, initial_comment or "", open_dm=True)
     digest = upload_hash(channel, thread_ts, filename, title, initial_comment, content)
-    where = f"{channel_id.strip()} ({channel})" + (f", thread {thread_ts}" if thread_ts else "")
+    where = destination_text(s, channel, thread_ts)
     header = f"DRAFT → {where} · preview_hash {digest}"
     self_dm = s.resolve_channel(f"@{s.me()}", open_dm=True)
     s.upload(
@@ -372,7 +393,8 @@ def files_upload_preview(
     with _previews_lock:
         _previews.add(digest)
     return (
-        f"Previewed {filename} ({len(content)} bytes) in your DM {self_dm}. preview_hash={digest}: after approval, call "
+        f"Previewed {filename} ({len(content)} bytes) for {where} in your DM [{self_dm}]. "
+        f"preview_hash={digest}: after approval, call "
         f"files_upload with the same channel_id, file_path, thread_ts, title and initial_comment plus this preview_hash."
     )
 
@@ -389,11 +411,13 @@ def files_upload(
     """Upload a file and share it in a channel or DM as you, with an optional comment. file_path: an absolute path
     on the machine running this server; title defaults to the file name. preview_hash: from files_upload_preview;
     the upload is then refused unless the target, thread_ts, file name, title, comment and the file's bytes are
-    exactly what was previewed, and each preview uploads once."""
+    exactly what was previewed, and each preview uploads once.
+    Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
+    SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
     filename, content = read_upload(file_path, initial_comment)
     s = slack()
-    channel = s.resolve_channel(channel_id, open_dm=True)
+    channel, initial_comment = prepare_write(s, channel_id, initial_comment or "", open_dm=True)
     if preview_hash is not None:
         claim_preview(preview_hash, upload_hash(channel, thread_ts, filename, title, initial_comment, content))
     try:
@@ -405,21 +429,22 @@ def files_upload(
             with _previews_lock:
                 _previews.add(preview_hash)
         raise
-    where = f" in thread {thread_ts}" if thread_ts else ""
+    where = destination_text(s, channel, thread_ts)
     link = f", {info['permalink']}" if info.get("permalink") else ""
-    return f"Uploaded {filename} to {channel}{where} (file {info.get('id', '')}{link})"
+    return f"Uploaded {filename} to {where} (file {info.get('id', '')}{link})"
 
 
 @tool(DESTRUCTIVE)
 def conversations_update_message(channel_id: str, timestamp: str, text: str, content_type: str = "text/markdown") -> str:
     """Edit a message you posted, replacing its text. content_type as in conversations_add_message; text/plain is
-    sent as text, which Slack still formats as mrkdwn on this method."""
+    sent as text, which Slack still formats as mrkdwn on this method.
+    Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
+    SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_text(text, content_type)
     s = slack()
-    data = s.call(
-        "chat.update", channel=s.resolve_channel(channel_id), ts=timestamp, **text_args(text, content_type, plain_flag=False)
-    )
-    return f"Updated {data['channel']} (ts={data['ts']})"
+    channel, text = prepare_write(s, channel_id, text)
+    data = s.call("chat.update", channel=channel, ts=timestamp, **text_args(text, content_type, plain_flag=False))
+    return f"Updated {destination_text(s, data['channel'])} (ts={data['ts']})"
 
 
 def search_terms(
@@ -647,25 +672,32 @@ def usergroups_me() -> str:
 
 @tool(WRITE)
 def reactions_add(channel_id: str, timestamp: str, emoji: str) -> str:
-    """Add an emoji reaction (name without colons) to a message."""
-    channel = slack().resolve_channel(channel_id)
-    slack().call("reactions.add", channel=channel, timestamp=timestamp, name=emoji.strip(":"))
-    return f"Added :{emoji.strip(':')}: to {timestamp} in {channel}"
+    """Add an emoji reaction (name without colons) to a message.
+    Use #channel or @name (required with SLACK_MCP_REQUIRE_NAMES=1). Results name the destination."""
+    s = slack()
+    channel, _ = prepare_write(s, channel_id)
+    s.call("reactions.add", channel=channel, timestamp=timestamp, name=emoji.strip(":"))
+    return f"Added :{emoji.strip(':')}: to {timestamp} in {destination_text(s, channel)}"
 
 
 @tool(DESTRUCTIVE)
 def reactions_remove(channel_id: str, timestamp: str, emoji: str) -> str:
-    """Remove your emoji reaction from a message."""
-    channel = slack().resolve_channel(channel_id)
-    slack().call("reactions.remove", channel=channel, timestamp=timestamp, name=emoji.strip(":"))
-    return f"Removed :{emoji.strip(':')}: from {timestamp} in {channel}"
+    """Remove your emoji reaction from a message.
+    Use #channel or @name (required with SLACK_MCP_REQUIRE_NAMES=1). Results name the destination."""
+    s = slack()
+    channel, _ = prepare_write(s, channel_id)
+    s.call("reactions.remove", channel=channel, timestamp=timestamp, name=emoji.strip(":"))
+    return f"Removed :{emoji.strip(':')}: from {timestamp} in {destination_text(s, channel)}"
 
 
 @tool(DESTRUCTIVE)
 def conversations_delete_message(channel_id: str, timestamp: str) -> dict:
-    """Delete a message you posted (permanent)."""
+    """Delete a message you posted (permanent).
+    Use #channel or @name (required with SLACK_MCP_REQUIRE_NAMES=1). Results name the destination."""
     s = slack()
-    return s.call("chat.delete", channel=s.resolve_channel(channel_id), ts=timestamp)
+    channel, _ = prepare_write(s, channel_id)
+    data = s.call("chat.delete", channel=channel, ts=timestamp)
+    return {**data, "destination": s.destination(channel)}
 
 
 def to_epoch(post_at: str) -> int:
@@ -686,17 +718,21 @@ def schedule_message(
     channel: str, post_at: str, text: str, thread_ts: str | None = None, content_type: str = "text/markdown"
 ) -> dict:
     """Schedule a message up to 120 days ahead. post_at: Unix seconds or ISO-8601 with offset.
-    content_type as in conversations_add_message; text/plain is sent as text, which Slack formats as mrkdwn here."""
+    content_type as in conversations_add_message; text/plain is sent as text, which Slack formats as mrkdwn here.
+    Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
+    SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
     check_text(text, content_type)
     s = slack()
-    return s.call(
+    channel, text = prepare_write(s, channel, text, open_dm=True)
+    data = s.call(
         "chat.scheduleMessage",
-        channel=s.resolve_channel(channel, open_dm=True),
+        channel=channel,
         post_at=to_epoch(post_at),
         thread_ts=thread_ts,
         **text_args(text, content_type, plain_flag=False),
     )
+    return {**data, "destination": s.destination(channel)}
 
 
 @tool(READ)
@@ -710,9 +746,12 @@ def list_scheduled_messages(channel: str | None = None, cursor: str | None = Non
 
 @tool(DESTRUCTIVE)
 def delete_scheduled_message(channel: str, scheduled_message_id: str) -> dict:
-    """Cancel a scheduled message before it posts."""
+    """Cancel a scheduled message before it posts.
+    Use #channel or @name (required with SLACK_MCP_REQUIRE_NAMES=1). Results name the destination."""
     s = slack()
-    return s.call("chat.deleteScheduledMessage", channel=s.resolve_channel(channel), scheduled_message_id=scheduled_message_id)
+    channel, _ = prepare_write(s, channel)
+    data = s.call("chat.deleteScheduledMessage", channel=channel, scheduled_message_id=scheduled_message_id)
+    return {**data, "destination": s.destination(channel)}
 
 
 @tool(DESTRUCTIVE)

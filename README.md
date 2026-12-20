@@ -23,7 +23,13 @@ A lean [MCP](https://modelcontextprotocol.io) server that acts in Slack as **you
 | `canvas_create`, `canvas_edit`, `canvas_find_sections`, `canvas_read`, `canvas_delete` | Canvases from and to markdown | `canvases.*`, `files.info` |
 | `list_create`, `list_items`, `list_item_create`, `list_items_update`, `list_item_delete`, `list_delete` | Slack Lists (paid plans); `list_delete` removes the List's file because Slack has no List-delete method | `slackLists.*`, `files.delete` |
 
-Wherever a tool takes a channel, it accepts an ID, `#channel-name`, or `@user` for that user's DM. `conversations_add_message`, `conversations_preview_message`, `schedule_message`, `files_upload_preview` and `files_upload` also accept `@a,@b` for a group DM with those users (it needs the `mpim:write` scope; Slack returns the existing group DM when one exists). Only those five tools open a DM that does not exist yet; read tools and `conversations_update_message` fail instead. A preview's hash covers the resolved channel, `thread_ts`, `content_type` and the exact text; an upload preview's hash covers the resolved channel, `thread_ts`, the file name, `title`, `initial_comment` and the SHA-256 of the file's bytes, so editing the file after its preview makes `files_upload` refuse it. A preview is optional: to require one, gate `files_upload` in your MCP client. `file_path` is an absolute path on the machine running the server, and an empty file is refused. Pending previews are held in memory, so a server restart drops them. A user is matched by ID, handle, then display or real name, and an ambiguous name is refused. Paging cursors carry the original window and page size. Tool names and parameters match [korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server) for the overlapping tools, so existing prompts and permission rules keep working.
+Channel arguments accept an ID, `#channel-name`, `@handle` or `@Full Name`. Message, reaction and upload results and draft headers name the destination when available. Text results include the ID in brackets. Dictionary results add `destination`.
+
+In message text and upload comments, write `<@Full Name>` or `<@handle>`. Unknown or ambiguous names stop the write. Previews and sends use the same resolved mentions. Inline code, fenced code, group mentions and broadcasts stay unchanged.
+
+Set `SLACK_MCP_REQUIRE_NAMES=1` or `true` to require named destinations and user mentions for message, reaction and upload writes, including previews and scheduled messages. By default IDs still work.
+
+`conversations_add_message`, `conversations_preview_message`, `schedule_message`, `files_upload_preview` and `files_upload` also accept `@a,@b` for a group DM with those users (it needs the `mpim:write` scope; Slack returns the existing group DM when one exists). Only those five tools open a DM that does not exist yet; read tools and `conversations_update_message` fail instead. A preview's hash covers the resolved channel, `thread_ts`, `content_type` and the exact text; an upload preview's hash covers the resolved channel, `thread_ts`, the file name, `title`, `initial_comment` and the SHA-256 of the file's bytes, so editing the file after its preview makes `files_upload` refuse it. A preview is optional: to require one, gate `files_upload` in your MCP client. `file_path` is an absolute path on the machine running the server, and an empty file is refused. Pending previews are held in memory, so a server restart drops them. A user is matched by ID, handle, then display or real name, and an ambiguous name is refused. Paging cursors carry the original window and page size. Tool names and parameters match [korotovsky/slack-mcp-server](https://github.com/korotovsky/slack-mcp-server) for the overlapping tools, so existing prompts and permission rules keep working.
 
 ## Message checks
 
@@ -32,7 +38,7 @@ Before any text is sent, `conversations_add_message`, `conversations_preview_mes
 | Check | When | Refuses |
 |---|---|---|
 | Dialect | always | Slack mrkdwn under `text/markdown`: `<url\|label>` links, `•` bullets, and `*single-asterisk*` spans (italic in markdown, bold in mrkdwn) |
-| Mentions | always | a bare `@name`, which notifies no one: use `<@U…>`, `<!subteam^S…>`, or backticks |
+| Mentions | always | a bare `@name`, which notifies no one: use `<@handle>`, `<@Full Name>`, `<!subteam^S…>`, or backticks |
 | `paragraphs` | opt-in | a paragraph or list item over 80 words or 5 sentences |
 | `plain-markup` | opt-in | markup in a `text/plain` message, where it shows literally |
 
