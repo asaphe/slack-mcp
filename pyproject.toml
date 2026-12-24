@@ -6,7 +6,7 @@ readme = "README.md"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp==2.3.0",
+    "mcp==2.4.0",
     "httpx>=0.29.0,<1",
 ]
 
@@ -17,9 +17,9 @@ slack-mcp-check = "slack_mcp.check_cli:main"
 [dependency-groups]
 dev = [
     "anyio>=4.16.0",
-    "mypy>=2.4.1",
+    "mypy>=2.5.0",
     "pytest>=9.2.0",
-    "ruff>=0.17.7",
+    "ruff>=0.17.8",
 ]
 
 [build-system]
