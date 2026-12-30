@@ -120,14 +120,18 @@ def test_at_user_opens_dm_when_none_exists(fake):
 def test_group_dm_opens_one_conversation_for_all_users(fake):
     fake.responses["conversations.open"] = {"channel": {"id": "G0GROUP"}}
     assert server.slack().resolve_channel("@bob, @ali", open_dm=True) == "G0GROUP"
-    assert fake.last("conversations.open")["users"] == "U01ALICE,U02BOB"
+    assert fake.last("conversations.open") == {"users": "U01ALICE,U02BOB"}
 
 
-def test_group_dm_refused_for_reads_and_single_user(fake):
-    with pytest.raises(SlackError, match="only be addressed when posting"):
-        server.slack().resolve_channel("@bob,@alice")
+def test_group_dm_lookup_without_creating_and_single_user(fake):
+    fake.responses["conversations.open"] = {"channel": {"id": "G0GROUP"}}
+    assert server.slack().resolve_channel("@bob,@alice") == "G0GROUP"
+    assert fake.last("conversations.open") == {"users": "U01ALICE,U02BOB", "prevent_creation": "true"}
+    fake.calls.clear()
     with pytest.raises(SlackError, match="at least two distinct users"):
         server.slack().resolve_channel("@bob,@Bob Roe", open_dm=True)
+    with pytest.raises(SlackError, match="at least two distinct users"):
+        server.slack().resolve_channel("@bob,@Bob Roe")
     assert not [c for c in fake.calls if c[0] == "conversations.open"]
 
 
@@ -230,10 +234,10 @@ def test_upload_preview_and_send_use_resolved_comment(fake, tmp_path):
     path = upload_env(fake, tmp_path)
     out = server.files_upload_preview("#general", path, initial_comment="For <@bob>")
     assert "#general (public channel) [C01GEN]" in out
-    assert fake.last("files.completeUploadExternal")["initial_comment"].endswith("\n\nFor <@U02BOB>")
+    assert fake.last("files.completeUploadExternal")["blocks"][0]["text"].endswith("\n\nFor <@U02BOB>")
     digest = out.split("preview_hash=")[1].split(":")[0]
     server.files_upload("#general", path, initial_comment="For <@bob>", preview_hash=digest)
-    assert fake.last("files.completeUploadExternal")["initial_comment"] == "For <@U02BOB>"
+    assert fake.last("files.completeUploadExternal")["blocks"] == [{"type": "markdown", "text": "For <@U02BOB>"}]
 
 
 WRITE_CASES = [
@@ -542,10 +546,11 @@ def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, t
     path = upload_env(fake, tmp_path)
     digest = preview_upload(path, thread_ts="1.1", title="Weekly", initial_comment="Report attached.")
     draft = fake.last("files.completeUploadExternal")
+    header = f"**DRAFT → #general (public channel) [C01GEN], thread 1.1 · preview_hash {digest}**"
     assert draft == {
         "files": [{"id": "F0UP", "title": "Weekly"}],
         "channel_id": "D0SELF",
-        "initial_comment": f"DRAFT → #general (public channel) [C01GEN], thread 1.1 · preview_hash {digest}\n\nReport attached.",
+        "blocks": [{"type": "markdown", "text": f"{header}\n\nReport attached."}],
     }
     out = server.files_upload(
         "#general", path, preview_hash=digest, thread_ts="1.1", title="Weekly", initial_comment="Report attached."
@@ -558,7 +563,7 @@ def test_upload_preview_goes_to_self_dm_and_hash_uploads_identical_bytes(fake, t
         "files": [{"id": "F0UP", "title": "Weekly"}],
         "channel_id": "C01GEN",
         "thread_ts": "1.1",
-        "initial_comment": "Report attached.",
+        "blocks": [{"type": "markdown", "text": "Report attached."}],
     }
     assert out == (
         "Uploaded report.html to #general (public channel) [C01GEN], thread 1.1 "
@@ -721,6 +726,10 @@ def test_upload_comment_is_checked_before_any_slack_call(fake, monkeypatch, tmp_
         server.files_upload_preview("#general", path, initial_comment=" ".join(["This sentence is filler."] * 7))
     assert fake.calls == []
     preview_upload(path, initial_comment="**Q4** numbers")
+    preview_upload(path)  # a preview with no comment still shows the header
+    draft = fake.last("files.completeUploadExternal")
+    assert draft["blocks"][0]["text"].startswith("**DRAFT → ")
+    assert "initial_comment" not in draft
 
 
 def test_upload_tool_annotations():
@@ -1021,18 +1030,31 @@ def test_every_text_tool_refuses_a_bare_mention_in_either_content_type(fake, nam
 
 
 def test_every_function_that_builds_a_text_payload_checks_it_first():
-    """text_args is the only place a text becomes a Slack argument, so each of its callers must run check_text first."""
-    assert inspect.getsource(server).count('"markdown_text"') == 1
+    """text_args and comment_args are the only places a text becomes a Slack argument, so each caller must check_text first."""
+    assert inspect.getsource(server).count('{"markdown_text":') == 1
     callers = [
         name
         for name, fn in inspect.getmembers(server, inspect.isfunction)
-        if fn.__module__ == server.__name__ and name != "text_args" and "text_args(" in inspect.getsource(fn)
+        if fn.__module__ == server.__name__
+        and name not in ("text_args", "comment_args", "check_text")
+        and "text_args(" in inspect.getsource(fn)
     ]
     assert sorted(callers) == text_tools()
     for name in callers:
         body = inspect.getsource(getattr(server, name))
         assert "check_text(text, content_type)" in body, name
         assert body.index("check_text(text, content_type)") < body.index("slack()"), name
+    comment_callers = [
+        name
+        for name, fn in inspect.getmembers(server, inspect.isfunction)
+        if fn.__module__ == server.__name__ and name != "comment_args" and "comment_args(" in inspect.getsource(fn)
+    ]
+    assert sorted(comment_callers) == ["files_upload", "files_upload_preview"]
+    for name in comment_callers:
+        body = inspect.getsource(getattr(server, name))
+        assert 'check_text(initial_comment or "", content_type)' in body, name
+        assert body.index("check_text(") < body.index("slack()"), name
+        assert body.index("check_text(") < body.index("comment_args("), name
 
 
 @pytest.mark.parametrize("name", text_tools())
@@ -1095,3 +1117,152 @@ def test_main_refuses_to_start_with_an_unknown_style_rule(monkeypatch):
     monkeypatch.setenv("SLACK_MCP_STYLE", "walls")
     with pytest.raises(SystemExit, match="slack-mcp: SLACK_MCP_STYLE: unknown style rule"):
         server.main()
+
+
+def test_formatted_upload_comment_is_one_message_with_the_file(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    server.files_upload("#general", path, initial_comment="**Report** attached.")
+    body = fake.last("files.completeUploadExternal")
+    assert body == {
+        "files": [{"id": "F0UP", "title": "report.html"}],
+        "channel_id": "C01GEN",
+        "blocks": [{"type": "markdown", "text": "**Report** attached."}],
+    }
+    assert "initial_comment" not in body
+
+
+def test_plain_upload_comment_uses_initial_comment(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    server.files_upload("#general", path, initial_comment="Report attached.", content_type="text/plain")
+    body = fake.last("files.completeUploadExternal")
+    assert body["initial_comment"] == "Report attached."
+    assert "blocks" not in body
+
+
+def test_upload_without_a_comment_sends_neither_comment_key(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    server.files_upload("#general", path)
+    body = fake.last("files.completeUploadExternal")
+    assert "initial_comment" not in body and "blocks" not in body
+
+
+def test_formatted_comment_and_file_share_a_thread_in_one_call(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    server.files_upload("#general", path, thread_ts="1.1", initial_comment="**See** the report.")
+    body = fake.last("files.completeUploadExternal")
+    assert body["thread_ts"] == "1.1"
+    assert body["blocks"] == [{"type": "markdown", "text": "**See** the report."}]
+    assert "initial_comment" not in body
+
+
+def test_upload_preview_refuses_a_changed_comment_or_content_type(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path, initial_comment="see this")
+    fake.calls.clear()
+    with pytest.raises(SlackError, match="does not match"):
+        server.files_upload("#general", path, preview_hash=digest, initial_comment="see that")
+    with pytest.raises(SlackError, match="does not match"):
+        server.files_upload("#general", path, preview_hash=digest, initial_comment="see this", content_type="text/plain")
+    assert uploads(fake) == []
+    assert digest in server._previews
+
+
+@pytest.mark.parametrize("tool", [server.files_upload, server.files_upload_preview])
+def test_upload_tools_refuse_wrong_dialect_comment_before_any_slack_call(fake, tmp_path, tool):
+    path = upload_env(fake, tmp_path)
+    fake.calls.clear()
+    kwargs = {"preview_hash": "0" * 16} if tool is server.files_upload else {}
+    with pytest.raises(SlackError, match="slack-mcp message check, a local check and not an error from Slack") as error:
+        tool("#general", path, initial_comment="*Status*\n• x", **kwargs)
+    assert "<<<\n**Status**\n- x\n>>>" in str(error.value)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("content_type", ["text/markdown", "text/plain"])
+@pytest.mark.parametrize("tool", [server.files_upload, server.files_upload_preview])
+def test_upload_tools_refuse_a_bare_mention_in_either_content_type(fake, tmp_path, tool, content_type):
+    path = upload_env(fake, tmp_path)
+    fake.calls.clear()
+    kwargs = {"preview_hash": "0" * 16} if tool is server.files_upload else {}
+    with pytest.raises(SlackError, match="slack-mcp message check"):
+        tool("#general", path, initial_comment="Ping @platform about it.", content_type=content_type, **kwargs)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("comment", [None, "fine"])
+@pytest.mark.parametrize("tool", [server.files_upload, server.files_upload_preview])
+def test_upload_tools_refuse_unknown_content_type_before_any_slack_call(fake, tmp_path, tool, comment):
+    path = upload_env(fake, tmp_path)
+    fake.calls.clear()
+    kwargs = {"preview_hash": "0" * 16} if tool is server.files_upload else {}
+    with pytest.raises(SlackError, match="content_type must be"):
+        tool("#general", path, initial_comment=comment, content_type="text/html", **kwargs)
+    assert fake.calls == []
+
+
+def test_plain_upload_preview_keeps_an_unbolded_header(fake, tmp_path):
+    path = upload_env(fake, tmp_path)
+    digest = preview_upload(path, initial_comment="see this", content_type="text/plain")
+    draft = fake.last("files.completeUploadExternal")
+    assert "blocks" not in draft
+    assert draft["initial_comment"].startswith("DRAFT → ")
+    assert f"preview_hash {digest}" in draft["initial_comment"]
+    assert draft["initial_comment"].endswith("\n\nsee this")
+
+
+def group_dm_env(fake):
+    fake.responses["conversations.open"] = {"channel": {"id": "G0GROUP"}}
+    fake.responses["chat.update"] = {"channel": "G0GROUP", "ts": "1.2"}
+    fake.responses["chat.delete"] = {"ts": "1.2"}
+
+
+@pytest.mark.parametrize(
+    ("tool", "kwargs", "method"),
+    [
+        (server.conversations_update_message, {"timestamp": "1.2", "text": "hi"}, "chat.update"),
+        (server.conversations_delete_message, {"timestamp": "1.2"}, "chat.delete"),
+        (server.reactions_add, {"timestamp": "1.2", "emoji": "eyes"}, "reactions.add"),
+    ],
+)
+def test_group_dm_name_is_looked_up_without_creating_it(fake, tool, kwargs, method):
+    group_dm_env(fake)
+    tool("@bob,@alice", **kwargs)
+    assert fake.last("conversations.open") == {"users": "U01ALICE,U02BOB", "prevent_creation": "true"}
+    assert fake.last(method)["channel"] == "G0GROUP"
+
+
+@pytest.mark.parametrize(
+    "reply",
+    [
+        lambda body: httpx.Response(200, json={"ok": False, "error": "channel_not_found"}),
+        lambda body: httpx.Response(200, json={"ok": True}),
+    ],
+)
+def test_missing_group_dm_is_refused_without_updating(fake, reply):
+    fake.responses["conversations.open"] = reply
+    with pytest.raises(SlackError, match="no group DM with @bob,@alice exists yet"):
+        server.conversations_update_message("@bob,@alice", "1.2", "hi")
+    assert not [m for m, _ in fake.calls if m == "chat.update"]
+
+
+def test_group_dm_lookup_propagates_an_unrelated_slack_error(fake):
+    fake.responses["conversations.open"] = lambda body: httpx.Response(200, json={"ok": False, "error": "missing_scope"})
+    with pytest.raises(SlackError, match="missing_scope"):
+        server.conversations_update_message("@bob,@alice", "1.2", "hi")
+    assert not [m for m, _ in fake.calls if m == "chat.update"]
+
+
+@pytest.mark.parametrize("tool", [server.files_upload, server.files_upload_preview])
+def test_an_over_long_upload_comment_never_opens_a_group_dm(fake, tmp_path, tool):
+    path = upload_env(fake, tmp_path)
+    fake.calls.clear()
+    with pytest.raises(SlackError, match="limited to 12,000 characters"):
+        tool("@bob,@alice", path, initial_comment="x" * 12001)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("name", text_tools())
+def test_an_over_long_message_never_reaches_slack(fake, name):
+    with pytest.raises(SlackError, match="limited to 12,000 characters"):
+        call_text_tool(name, "x" * 12001)
+    assert fake.calls == []
