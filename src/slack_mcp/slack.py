@@ -85,7 +85,7 @@ class Slack:
 
     def upload(self, filename: str, content: bytes, channel: str, **share: Any) -> dict:
         """Upload bytes and share them in channel: get an upload URL, POST the raw bytes, complete the upload.
-        share: thread_ts, title, initial_comment. Returns the completed file object."""
+        share: thread_ts, title, initial_comment, blocks. Returns the completed file object."""
         try:  # nothing is shared before files.completeUploadExternal, so any failure up to it is a SlackError
             target = self.call("files.getUploadURLExternal", filename=filename, length=len(content))
             url = target.get("upload_url", "")
@@ -208,17 +208,28 @@ class Slack:
 
     def resolve_channel(self, raw: str, open_dm: bool = False) -> str:
         """Accept a channel ID, #name, @user, or @a,@b for a group DM; return the conversation ID.
-        Only open_dm may create a DM."""
+        Only open_dm may create a DM. Without it, an existing group DM is looked up and a missing one is refused."""
         raw = raw.strip()
         if raw.startswith("#"):
             return self.channel_id_by_name(raw)
         if raw.startswith("@") and "," in raw:
-            if not open_dm:
-                raise SlackError(f"a group DM ({raw}) can only be addressed when posting")
             user_ids = sorted({self.resolve_user(part) for part in raw.split(",") if part.strip()})
             if len(user_ids) < 2:
                 raise SlackError(f"a group DM needs at least two distinct users, got {raw!r}")
-            return self.call("conversations.open", users=",".join(user_ids))["channel"]["id"]
+            if open_dm:
+                return self.call("conversations.open", users=",".join(user_ids))["channel"]["id"]
+            try:
+                opened = self.call("conversations.open", users=",".join(user_ids), prevent_creation=True)
+            except SlackError as error:
+                # Slack documents prevent_creation, not the missing-mpim reply.
+                if str(error).startswith("conversations.open: channel_not_found"):
+                    raise SlackError(f"no group DM with {raw} exists yet") from error
+                raise
+            channel = opened.get("channel")
+            channel_id = channel.get("id") if isinstance(channel, dict) else None
+            if not channel_id:
+                raise SlackError(f"no group DM with {raw} exists yet")
+            return channel_id
         if raw.startswith("@"):
             user_id = self.resolve_user(raw)
             dm = self.ims().get(user_id) or self.ims(refresh=True).get(user_id)

@@ -178,8 +178,18 @@ def text_args(text: str, content_type: str, plain_flag: bool = True) -> dict[str
     raise SlackError("content_type must be 'text/markdown' or 'text/plain'")
 
 
+def comment_args(comment: str | None, content_type: str) -> dict[str, Any]:
+    """Slack fields for an upload comment: a markdown block, or initial_comment for plain text. Empty sends neither."""
+    if not comment:
+        return {}
+    if "markdown_text" in text_args(comment, content_type):
+        return {"blocks": [{"type": "markdown", "text": comment}]}
+    return {"initial_comment": comment}
+
+
 def check_text(text: str, content_type: str) -> None:
     """Refuse a text the checks reject, before any Slack call, so a refused message never resolves a channel or opens a DM."""
+    text_args(text, content_type)
     try:
         result = check(text, content_type, parse_style(os.environ.get(STYLE_ENV)))
     except ValueError as error:
@@ -315,8 +325,8 @@ def conversations_preview_message(
     )
 
 
-def read_upload(file_path: str, initial_comment: str | None) -> tuple[str, bytes]:
-    """The file's name and bytes, refused before any Slack call when the path or comment is unusable."""
+def read_upload(file_path: str) -> tuple[str, bytes]:
+    """The file's name and bytes, refused before any Slack call when the path is unusable."""
     if not os.path.isabs(file_path):
         raise SlackError("file_path must be an absolute path")
     if not os.path.isfile(file_path):
@@ -325,26 +335,19 @@ def read_upload(file_path: str, initial_comment: str | None) -> tuple[str, bytes
         content = f.read()
     if not content:
         raise SlackError(f"refusing to upload an empty file: {file_path}")
-    if initial_comment:
-        check_comment(initial_comment)
     return os.path.basename(file_path), content
 
 
-def check_comment(comment: str) -> None:
-    """An upload's comment gets the mention check and the paragraphs rule; it has no content_type to rewrite into."""
-    try:
-        style = parse_style(os.environ.get(STYLE_ENV)) - {"plain-markup"}
-    except ValueError as error:
-        raise SlackError(str(error)) from error
-    result = check(comment, "text/plain", style)
-    if result.issues:
-        raise SlackError(refusal(result))
-
-
 def upload_hash(
-    channel: str, thread_ts: str | None, filename: str, title: str | None, comment: str | None, content: bytes
+    channel: str,
+    thread_ts: str | None,
+    filename: str,
+    title: str | None,
+    comment: str | None,
+    content: bytes,
+    content_type: str,
 ) -> str:
-    """Identity of an upload: the resolved channel, how it is shared, and the exact file bytes."""
+    """Identity of an upload: the resolved channel, how it is shared, the comment dialect, and the exact file bytes."""
     canon = json.dumps(
         {
             "channel": channel,
@@ -352,6 +355,7 @@ def upload_hash(
             "filename": filename,
             "title": title or None,
             "initial_comment": comment or None,
+            "content_type": content_type,
             "file_sha256": hashlib.sha256(content).hexdigest(),
         },
         sort_keys=True,
@@ -368,34 +372,34 @@ def files_upload_preview(
     thread_ts: str | None = None,
     title: str | None = None,
     initial_comment: str | None = None,
+    content_type: str = "text/markdown",
 ) -> str:
-    """Upload a DRAFT of a file to your own DM, with the comment it would carry, and return its preview_hash.
-    file_path: an absolute path on the machine running this server. Sending it is files_upload with the same
-    channel_id, file_path, thread_ts, title and initial_comment plus preview_hash; it refuses the upload if any of
-    them or the file's bytes changed since the preview. Previews live until the server restarts.
+    """Upload a DRAFT of a file and its comment as one message to your own DM, and return its preview_hash.
+    content_type as in files_upload. file_path: an absolute path on the machine running this server.
+    Sending it is files_upload with the same channel_id, file_path, thread_ts, title, initial_comment and
+    content_type plus preview_hash; it refuses the upload if any of them or the file's bytes changed since the
+    preview. Previews live until the server restarts.
     Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
     SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
-    filename, content = read_upload(file_path, initial_comment)
+    check_text(initial_comment or "", content_type)
+    filename, content = read_upload(file_path)
     s = slack()
     channel, initial_comment = prepare_write(s, channel_id, initial_comment or "", open_dm=True)
-    digest = upload_hash(channel, thread_ts, filename, title, initial_comment, content)
+    digest = upload_hash(channel, thread_ts, filename, title, initial_comment, content, content_type)
     where = destination_text(s, channel, thread_ts)
     header = f"DRAFT → {where} · preview_hash {digest}"
+    header = f"**{header}**" if content_type == "text/markdown" else header
+    comment = f"{header}\n\n{initial_comment}" if initial_comment else header
     self_dm = s.resolve_channel(f"@{s.me()}", open_dm=True)
-    s.upload(
-        filename,
-        content,
-        self_dm,
-        title=title,
-        initial_comment=f"{header}\n\n{initial_comment}" if initial_comment else header,
-    )
+    s.upload(filename, content, self_dm, title=title, **comment_args(comment, content_type))
     with _previews_lock:
         _previews.add(digest)
     return (
         f"Previewed {filename} ({len(content)} bytes) for {where} in your DM [{self_dm}]. "
         f"preview_hash={digest}: after approval, call "
-        f"files_upload with the same channel_id, file_path, thread_ts, title and initial_comment plus this preview_hash."
+        f"files_upload with the same channel_id, file_path, thread_ts, title, initial_comment and content_type "
+        f"plus this preview_hash."
     )
 
 
@@ -406,22 +410,28 @@ def files_upload(
     thread_ts: str | None = None,
     title: str | None = None,
     initial_comment: str | None = None,
+    content_type: str = "text/markdown",
     preview_hash: str | None = None,
 ) -> str:
-    """Upload a file and share it in a channel or DM as you, with an optional comment. file_path: an absolute path
-    on the machine running this server; title defaults to the file name. preview_hash: from files_upload_preview;
-    the upload is then refused unless the target, thread_ts, file name, title, comment and the file's bytes are
-    exactly what was previewed, and each preview uploads once.
+    """Upload a file and share it in a channel or DM as you. The comment and the file are one message.
+    content_type as in conversations_add_message, but Slack still formats text/plain as mrkdwn here.
+    file_path: an absolute path on the machine running this server;
+    title defaults to the file name. preview_hash: from files_upload_preview; the upload is then refused unless
+    the target, thread_ts, file name, title, comment, content_type and the file's bytes are exactly what was
+    previewed, and each preview uploads once.
     Use #channel or @name and <@handle> or <@Full Name> mentions. Results name the destination.
     SLACK_MCP_REQUIRE_NAMES=1 requires names for both."""
     check_thread_ts(thread_ts)
-    filename, content = read_upload(file_path, initial_comment)
+    check_text(initial_comment or "", content_type)
+    filename, content = read_upload(file_path)
     s = slack()
     channel, initial_comment = prepare_write(s, channel_id, initial_comment or "", open_dm=True)
     if preview_hash is not None:
-        claim_preview(preview_hash, upload_hash(channel, thread_ts, filename, title, initial_comment, content))
+        claim_preview(preview_hash, upload_hash(channel, thread_ts, filename, title, initial_comment, content, content_type))
     try:
-        info = s.upload(filename, content, channel, thread_ts=thread_ts, title=title, initial_comment=initial_comment or None)
+        info = s.upload(
+            filename, content, channel, thread_ts=thread_ts, title=title, **comment_args(initial_comment, content_type)
+        )
     except (
         SlackError
     ):  # failed before completing, or Slack refused the completion: nothing shared; a transport error completing it stays spent
